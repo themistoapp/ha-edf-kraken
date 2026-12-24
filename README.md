@@ -64,6 +64,8 @@ card picker. It shows EDF's own peak (solid) and off-peak (light) use for each d
 kWh / £ switch in the corner. Tap a day to see its figures. It ends on the last day EDF has
 sent data for, usually a day or two ago, and opens on the last complete one.
 
+It's always dark, to match the NSP cards in [Halo Cards](https://github.com/themistoapp/halo-cards).
+
 Everything can be set in the card's visual editor, or in YAML:
 
 ```yaml
@@ -71,7 +73,7 @@ type: custom:edf-usage-card
 title: Electricity use
 days: 7                  # 3 to 31
 unit: gbp                # start in £ (kwh by default); the switch remembers your choice per device
-colour: blue             # blue, green, orange, purple, pink, teal, yellow or any CSS colour
+colour: orange           # orange (default), blue, green, purple, pink, teal, yellow or any CSS colour
 logo: /local/edf.svg     # optional image in the top right, from your /config/www folder
 mpan: "1200000000000"    # only if you have more than one import meter
 ```

@@ -2,10 +2,8 @@
 // Daily peak and off-peak use from EDF's own half-hourly meter data, in kWh or £.
 // It ends on the last day EDF has sent data for: nothing is estimated.
 
-const PALETTE = [
-  ["#2f7bff", "#6aa3ff"], ["#1f9d63", "#4cc9a0"], ["#e8742f", "#f4a36a"],
-  ["#6f5cff", "#a99bff"], ["#d6457f", "#f78fb6"], ["#1a9f95", "#5fe0d4"], ["#c28a0c", "#f2b84a"],
-];
+// Bright enough for the card's dark background.
+const PALETTE = ["#6aa3ff", "#4cc9a0", "#ff8a3d", "#a99bff", "#f78fb6", "#5fe0d4", "#f2b84a"];
 const NAMED = { blue: 0, green: 1, orange: 2, purple: 3, pink: 4, teal: 5, yellow: 6 };
 const KINDS = ["peak_energy", "off_peak_energy", "peak_cost", "off_peak_cost"];
 const REFRESH = 10 * 60000;
@@ -20,10 +18,10 @@ function startOfDay(t, offset = 0) {
   return d.getTime();
 }
 
-/** A palette name or any CSS colour; blue by default. */
-function colourOf(name, dark) {
+/** A palette name or any CSS colour; the NSP cards' orange by default. */
+function colourOf(name) {
   if (name && !(name in NAMED)) return name;
-  return PALETTE[NAMED[name] ?? 0][dark ? 1 : 0];
+  return PALETTE[NAMED[name] ?? NAMED.orange];
 }
 
 function niceMax(v) {
@@ -52,11 +50,10 @@ class EdfUsageCard extends HTMLElement {
   }
 
   set hass(hass) {
-    const first = !this._hass, dark = !!hass?.themes?.darkMode;
+    const first = !this._hass;
     this._hass = hass;
-    // Statistics, not states, so only a theme change needs a redraw.
+    // Statistics, not states, so state changes don't need a redraw.
     if (first) this._load();
-    else if (dark !== this._dark) this._render();
   }
 
   getCardSize() {
@@ -141,8 +138,6 @@ class EdfUsageCard extends HTMLElement {
   _render() {
     if (!this._config) return;
     if (!this.shadowRoot) this.attachShadow({ mode: "open" });
-    const hass = this._hass, dark = !!hass?.themes?.darkMode;
-    this._dark = dark;
     this._width = this.clientWidth;
     const title = esc(this._config.title ?? "Electricity use");
     const pill = `<div class="seg" role="group" aria-label="Unit">
@@ -152,9 +147,9 @@ class EdfUsageCard extends HTMLElement {
     if (this._error) body = `<div class="empty">${esc(this._error)}</div>`;
     else if (!this._meter) body = `<div class="empty">Loading…</div>`;
     else if (!this._days) body = `<div class="empty">EDF hasn't sent any meter data yet. It usually arrives a day or two late.</div>`;
-    else body = this._body(dark);
+    else body = this._body();
     this.shadowRoot.innerHTML = `<style>${STYLES}</style>
-      <ha-card class="${dark ? "dark" : ""}"><div class="inner">
+      <ha-card><div class="inner">
         <header><h2>${title}</h2><div class="end">${pill}${this._config.logo ? `<img class="logo" src="${esc(this._config.logo)}" alt="">` : ""}</div></header>${body}
       </div></ha-card>`;
     for (const b of this.shadowRoot.querySelectorAll("[data-unit]")) {
@@ -169,8 +164,8 @@ class EdfUsageCard extends HTMLElement {
     }
   }
 
-  _body(dark) {
-    const days = this._days, colour = colourOf(this._config.colour, dark);
+  _body() {
+    const days = this._days, colour = colourOf(this._config.colour);
     const full = days.filter((d) => this._complete(d));
     const sel = days.includes(this._sel) ? this._sel : full[full.length - 1] ?? days[days.length - 1];
 
@@ -183,7 +178,7 @@ class EdfUsageCard extends HTMLElement {
     const share = (v) => `${all > 0 ? Math.round((v / all) * 100) : 0}% of the day`;
     const figs = `<div class="stats">
         <div><div class="lab">${esc(label)}</div><div class="big">${esc(this._fmt(all))}${small}</div>
-          <div class="note ${complete ? "good" : ""}">${complete ? "EDF meter data" : `Data to ${esc(until)}`}</div></div>
+          <div class="note">${complete ? "EDF meter data" : `Data to ${esc(until)}`}</div></div>
         <div><div class="lab">Off-peak</div><div class="big sm">${esc(this._fmt(off))}${small}</div>
           <div class="note">${share(off)}</div></div>
         <div><div class="lab">Peak</div><div class="big sm">${esc(this._fmt(peak))}${small}</div>
@@ -191,14 +186,14 @@ class EdfUsageCard extends HTMLElement {
       </div>`;
 
     // Chart: one bar per day, off-peak below peak.
-    const W = Math.max(this.clientWidth - 32, 240), H = 150, L = 34, B = 18, T = 6;
+    const W = Math.max(this.clientWidth - 32, 240), H = 138, L = 38, B = 18, T = 6;
     const max = niceMax(Math.max(...days.map((d) => this._value(d, "peak") + this._value(d, "off_peak")), 0));
     const Y = (v) => T + (H - T - B) * (1 - v / max);
     const slot = (W - L) / days.length, barW = Math.min(slot * 0.6, 36);
     const parts = [];
     for (let i = 0; i <= 2; i++) {
       const v = (max / 2) * i, y = Y(v);
-      parts.push(`<line class="grid ${i ? "dash" : ""}" x1="${L}" x2="${W}" y1="${y}" y2="${y}"/>`);
+      parts.push(`<line class="grid" x1="${L}" x2="${W}" y1="${y}" y2="${y}"/>`);
       const n = String(Number(v.toFixed(2)));
       parts.push(`<text class="ax" x="${L - 6}" y="${y + 3}" text-anchor="end">${this._unit === "gbp" ? "£" + n : n}</text>`);
     }
@@ -206,7 +201,7 @@ class EdfUsageCard extends HTMLElement {
       const x = L + slot * di + (slot - barW) / 2;
       const offV = this._value(d, "off_peak"), peakV = this._value(d, "peak");
       const yOff = Y(offV), yTop = Y(offV + peakV), base = Y(0);
-      parts.push(`<g data-day="${d}" class="day ${d === sel ? "sel" : ""}"><rect class="hit" x="${L + slot * di}" y="0" width="${slot}" height="${H}"/>`);
+      parts.push(`<g data-day="${d}" class="day ${d === sel ? "sel" : ""}"><rect class="hit" x="${L + slot * di}" y="0" width="${slot}" height="${H}" rx="8"/>`);
       if (offV > 0) parts.push(`<rect x="${x}" y="${yOff}" width="${barW}" height="${Math.max(base - yOff, 1)}" rx="1.5" fill="${esc(colour)}" fill-opacity=".45"/>`);
       if (peakV > 0) parts.push(`<rect x="${x}" y="${yTop}" width="${barW}" height="${Math.max(yOff - yTop, 1)}" rx="1.5" fill="${esc(colour)}"/>`);
       const lab = new Date(d).toLocaleDateString(undefined, days.length > 10 ? { day: "numeric" } : { weekday: "short" });
@@ -218,54 +213,40 @@ class EdfUsageCard extends HTMLElement {
   }
 }
 
+// Matches Halo Cards' NSP cards: always dark, flat, Roboto. Keep the colours in step with nspStyles there.
 const STYLES = `
-  :host { display: block; height: 100%; }
-  ha-card {
-    --surface: var(--ha-card-background, var(--card-background-color, #fff));
-    --ink: var(--primary-text-color, #1b1b1f);
-    --ink-2: var(--secondary-text-color, #5c5c66);
-    --line: var(--divider-color, rgba(0,0,0,.12));
-    --sunken: color-mix(in srgb, var(--ink) 9%, transparent);
-    --good: #1f8a5b;
-    --press: 0 1px 2px rgba(0,0,0,.28), 0 2px 6px rgba(0,0,0,.14);
-    display: block; height: 100%; box-sizing: border-box; overflow: hidden; background: var(--surface); color: var(--ink);
-    border-radius: var(--ha-card-border-radius, 12px);
-    font-family: var(--paper-font-body1_-_font-family, system-ui, sans-serif);
-    box-shadow: 0 14px 36px -4px rgba(20, 20, 40, .22), 0 3px 8px rgba(20, 20, 40, .12);
-  }
-  ha-card.dark { --sunken: color-mix(in srgb, var(--ink) 14%, transparent); --good: #4cc9a0; --press: 0 1px 2px rgba(0,0,0,.6), 0 2px 8px rgba(0,0,0,.4);
-    box-shadow: 0 14px 36px -4px rgba(0,0,0,.65), 0 3px 8px rgba(0,0,0,.45); }
-  .inner { padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; height: 100%; box-sizing: border-box; }
-  header { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 24px; }
-  h2 { margin: 0; font-size: 16px; line-height: 22px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .seg { flex: none; display: flex; padding: 3px; border-radius: 99px; background: var(--sunken); }
-  .seg button { border: 0; background: none; padding: 5px 14px; border-radius: 99px; font: inherit; font-size: 13px; line-height: 18px; font-weight: 500; color: var(--ink-2); cursor: pointer; transition: background .2s ease, color .2s ease; }
-  .seg button[aria-pressed="true"] { background: var(--ink); color: var(--surface); box-shadow: var(--press); }
-  .lab { font-size: 10px; line-height: 12px; font-weight: 500; text-transform: uppercase; letter-spacing: .06em; color: var(--ink-2); font-family: var(--code-font-family, ui-monospace, monospace); }
+  :host { display: block; height: 100%; --ink: #f2f2f2; --soft: #b9b9bb; --quiet: #8f8f91; --line: #2b2b2d; --track: #4b4b4d; --card: #1d1d1e; }
+  ha-card { display: block; height: 100%; box-sizing: border-box; overflow: hidden; border: 0; border-radius: 8px; box-shadow: none; background: var(--card); color: var(--ink);
+    font-family: Roboto, var(--ha-font-family-body, sans-serif); font-size: 16px; line-height: 1.2; font-variant-numeric: tabular-nums; -webkit-user-select: none; user-select: none; }
+  .inner { padding: 8px 16px 12px; display: flex; flex-direction: column; gap: 8px; height: 100%; box-sizing: border-box; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; }
+  h2 { margin: 0; font-size: 16px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .end { display: flex; align-items: center; gap: 10px; flex: none; }
+  .logo { height: 28px; width: auto; max-width: 72px; object-fit: contain; display: block; }
+  .seg { flex: none; display: flex; border-radius: 18px; background: var(--line); }
+  .seg button { border: 0; margin: 0; background: none; height: 36px; padding: 0 16px; border-radius: 18px; font: inherit; font-size: 14px; color: var(--soft); cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+  .seg button[aria-pressed="true"] { background: var(--track); color: var(--ink); }
+  .seg button:active { opacity: .5; }
   .stats { display: flex; gap: 8px; }
   .stats > div { flex: 1; min-width: 0; }
   .stats > div:first-child { flex: 1.3; }
-  .big { font-size: 26px; line-height: 30px; font-weight: 600; letter-spacing: -.04em; margin-top: 2px; white-space: nowrap; font-variant-numeric: tabular-nums; }
-  .big.sm { font-size: 20px; line-height: 30px; }
-  .big small { font-size: 12px; font-weight: 500; letter-spacing: 0; color: var(--ink-2); margin-left: 3px; }
-  .note { font-size: 12px; line-height: 16px; color: var(--ink-2); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .note.good { color: var(--good); }
-  .end { display: flex; align-items: center; gap: 10px; flex: none; }
-  .logo { height: 28px; width: auto; max-width: 72px; object-fit: contain; display: block; }
+  .lab { font-size: 14px; line-height: 18px; color: var(--soft); }
+  .big { font-size: 28px; line-height: 34px; font-weight: 500; white-space: nowrap; }
+  .big.sm { font-size: 20px; }
+  .big small { font-size: 14px; line-height: 1; font-weight: 400; color: var(--quiet); margin-left: 4px; }
+  .note { font-size: 13px; line-height: 16px; color: var(--quiet); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .chart svg { display: block; overflow: visible; }
   .grid { stroke: var(--line); stroke-width: 1; }
-  .grid.dash { stroke-dasharray: 2 4; }
-  .ax { fill: var(--ink-2); opacity: .8; font: 500 10px var(--code-font-family, ui-monospace, monospace); }
-  .ax.on { fill: var(--ink); opacity: 1; font-weight: 700; }
-  .day { cursor: pointer; }
+  .ax { fill: var(--quiet); font-size: 12px; }
+  .ax.on { fill: var(--ink); font-weight: 500; }
+  .day { cursor: pointer; -webkit-tap-highlight-color: transparent; }
   .hit { fill: transparent; }
-  .day.sel .hit { fill: var(--sunken); }
-  .key { display: flex; gap: 12px; justify-content: center; font: 500 11px/14px var(--code-font-family, ui-monospace, monospace); color: var(--ink-2); }
-  .key span { display: inline-flex; align-items: center; gap: 5px; }
-  .k { display: inline-block; width: 10px; height: 10px; border-radius: 2px; background: var(--ink-2); }
+  .day.sel .hit { fill: #262628; }
+  .key { display: flex; gap: 16px; justify-content: center; font-size: 13px; line-height: 16px; color: var(--quiet); }
+  .key span { display: inline-flex; align-items: center; gap: 6px; }
+  .k { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
   .k.light { opacity: .45; }
-  .empty { padding: 24px 8px; text-align: center; color: var(--ink-2); font-size: 13px; line-height: 18px; }
-  @media (prefers-reduced-motion: reduce) { .seg button { transition: none; } }
+  .empty { margin: auto; padding: 0 20px; text-align: center; color: var(--quiet); }
 `;
 
 const BASIC_SCHEMA = [
