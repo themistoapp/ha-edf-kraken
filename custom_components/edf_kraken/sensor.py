@@ -15,15 +15,12 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.const import EntityCategory, UnitOfEnergy, UnitOfPower
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_track_utc_time_change
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
 from . import EdfConfigEntry
-from .circuits import layout
-from .const import DOMAIN, MANUFACTURER
 from .coordinator import (
     AccountCoordinator,
     ConsumptionCoordinator,
@@ -31,11 +28,9 @@ from .coordinator import (
     RatesCoordinator,
     TariffRates,
     TelemetryCoordinator,
-    TrackedDay,
 )
 from .entity import account_device, meter_device
 from .models import AccountData, MeterPoint, Rate, merge_rates, rate_at
-from .tracker import DeviceTracker
 
 GBP_PER_KWH = "GBP/kWh"
 GBP_PER_DAY = "GBP/day"
@@ -68,45 +63,6 @@ async def async_setup_entry(
                 TelemetrySensor(telemetry, number, point, desc) for desc in TELEMETRY_SENSORS
             ]
     async_add_entities(entities)
-
-    # Circuits and the loads inside them are split hour by hour and settled
-    # against the meter, so they skip the live running totals.
-    board = {c.subentry_id: c for point in account.data.meter_points for c in layout(entry.subentries.values(), point.mpan)}
-    inside = {load.subentry_id: c for c in board.values() for load in c.loads}
-    for subentry_id, tracker in data.trackers.items():
-        subentry = entry.subentries[subentry_id]
-        if subentry_id in board:
-            model = "Circuit (CT clamp)"
-            if board[subentry_id].loads:
-                model += ", excluding " + ", ".join(load.name for load in board[subentry_id].loads)
-        elif subentry_id in inside:
-            model = f"Inside {inside[subentry_id].name}"
-        else:
-            model = "Tracked device"
-        device = DeviceInfo(
-            identifiers={(DOMAIN, f"tracked_{subentry_id}")},
-            name=subentry.title,
-            manufacturer=MANUFACTURER,
-            model=model,
-            via_device=(DOMAIN, f"electricity_{tracker.mpan}"),
-        )
-        loads = [data.trackers[load.subentry_id] for load in board[subentry_id].loads] if subentry_id in board else []
-        grouped = subentry_id in board or subentry_id in inside
-        async_add_entities(
-            [
-                *(
-                    TrackedDeviceSensor(tracker, subentry_id, device, desc)
-                    for desc in TRACKED_SENSORS
-                    if not grouped
-                ),
-                TrackedCurrentCostSensor(tracker, subentry_id, device, loads),
-                *(
-                    TrackedDaySensor(data.consumption, subentry_id, device, desc)
-                    for desc in TRACKED_DAY_SENSORS
-                ),
-            ],
-            config_subentry_id=subentry_id,
-        )
 
 
 # -- account -------------------------------------------------------------
@@ -523,205 +479,3 @@ class TelemetrySensor(MeterPointEntity, CoordinatorEntity[TelemetryCoordinator],
     def extra_state_attributes(self) -> dict[str, Any] | None:
         data = self.coordinator.data or {}
         return {"read_at": data.get("readAt")}
-
-
-# -- tracked devices -------------------------------------------------------------
-
-
-@dataclass(frozen=True, kw_only=True)
-class TrackedSensorDescription(SensorEntityDescription):
-    value_fn: Callable[[dict[str, float]], float]
-
-
-TRACKED_SENSORS = (
-    TrackedSensorDescription(
-        key="peak_energy",
-        translation_key="tracked_peak_energy",
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        suggested_display_precision=3,
-        value_fn=lambda t: round(t["peak_kwh"], 4),
-    ),
-    TrackedSensorDescription(
-        key="off_peak_energy",
-        translation_key="tracked_off_peak_energy",
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        suggested_display_precision=3,
-        value_fn=lambda t: round(t["off_peak_kwh"], 4),
-    ),
-    TrackedSensorDescription(
-        key="peak_cost",
-        translation_key="tracked_peak_cost",
-        device_class=SensorDeviceClass.MONETARY,
-        state_class=SensorStateClass.TOTAL,
-        native_unit_of_measurement="GBP",
-        suggested_display_precision=2,
-        value_fn=lambda t: round(t["peak_cost"], 4),
-    ),
-    TrackedSensorDescription(
-        key="off_peak_cost",
-        translation_key="tracked_off_peak_cost",
-        device_class=SensorDeviceClass.MONETARY,
-        state_class=SensorStateClass.TOTAL,
-        native_unit_of_measurement="GBP",
-        suggested_display_precision=2,
-        value_fn=lambda t: round(t["off_peak_cost"], 4),
-    ),
-    TrackedSensorDescription(
-        key="total_cost",
-        translation_key="tracked_total_cost",
-        device_class=SensorDeviceClass.MONETARY,
-        state_class=SensorStateClass.TOTAL,
-        native_unit_of_measurement="GBP",
-        suggested_display_precision=2,
-        value_fn=lambda t: round(t["peak_cost"] + t["off_peak_cost"], 4),
-    ),
-)
-
-
-class TrackedDeviceSensor(SensorEntity):
-    """Running totals for a tracked device; long-term statistics give the daily split."""
-
-    _attr_has_entity_name = True
-    _attr_should_poll = False
-    entity_description: TrackedSensorDescription
-
-    def __init__(self, tracker: DeviceTracker, subentry_id: str, device: DeviceInfo, description) -> None:
-        self.entity_description = description
-        self._tracker = tracker
-        self._attr_unique_id = f"tracked_{subentry_id}_{description.key}"
-        self._attr_device_info = device
-
-    async def async_added_to_hass(self) -> None:
-        self.async_on_remove(self._tracker.add_listener(self.async_write_ha_state))
-
-    @property
-    def native_value(self) -> float:
-        return self.entity_description.value_fn(self._tracker.totals)
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        return {"source": self._tracker.source}
-
-
-class TrackedCurrentCostSensor(SensorEntity):
-    """What the device is costing right now: live power x current rate.
-
-    For a circuit, the loads inside it are taken off.
-    """
-
-    _attr_has_entity_name = True
-    _attr_should_poll = False
-    _attr_translation_key = "tracked_current_cost"
-    _attr_native_unit_of_measurement = "GBP/h"
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_suggested_display_precision = 2
-
-    def __init__(
-        self, tracker: DeviceTracker, subentry_id: str, device: DeviceInfo, loads: list[DeviceTracker]
-    ) -> None:
-        self._tracker = tracker
-        self._loads = loads
-        self._attr_unique_id = f"tracked_{subentry_id}_current_cost"
-        self._attr_device_info = device
-
-    async def async_added_to_hass(self) -> None:
-        for tracker in (self._tracker, *self._loads):
-            self.async_on_remove(tracker.add_listener(self.async_write_ha_state))
-        # The rate can change while the power stays the same.
-        self.async_on_remove(
-            async_track_utc_time_change(self.hass, self._tick, minute=(0, 30), second=1)
-        )
-
-    @callback
-    def _tick(self, _now: datetime) -> None:
-        self.async_write_ha_state()
-
-    @property
-    def available(self) -> bool:
-        return self._tracker.current_cost_per_hour is not None
-
-    @property
-    def native_value(self) -> float | None:
-        value = self._tracker.current_cost_per_hour
-        if value is None:
-            return None
-        value -= sum(load.current_cost_per_hour or 0.0 for load in self._loads)
-        return round(max(value, 0.0), 4)
-
-
-@dataclass(frozen=True, kw_only=True)
-class TrackedDaySensorDescription(SensorEntityDescription):
-    value_fn: Callable[[TrackedDay], float]
-
-
-TRACKED_DAY_SENSORS = (
-    TrackedDaySensorDescription(
-        key="day_peak_energy",
-        translation_key="tracked_day_peak_energy",
-        device_class=SensorDeviceClass.ENERGY,
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        suggested_display_precision=2,
-        value_fn=lambda d: d.peak_kwh,
-    ),
-    TrackedDaySensorDescription(
-        key="day_off_peak_energy",
-        translation_key="tracked_day_off_peak_energy",
-        device_class=SensorDeviceClass.ENERGY,
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        suggested_display_precision=2,
-        value_fn=lambda d: d.off_peak_kwh,
-    ),
-    TrackedDaySensorDescription(
-        key="day_peak_cost",
-        translation_key="tracked_day_peak_cost",
-        device_class=SensorDeviceClass.MONETARY,
-        native_unit_of_measurement="GBP",
-        suggested_display_precision=2,
-        value_fn=lambda d: d.peak_cost,
-    ),
-    TrackedDaySensorDescription(
-        key="day_off_peak_cost",
-        translation_key="tracked_day_off_peak_cost",
-        device_class=SensorDeviceClass.MONETARY,
-        native_unit_of_measurement="GBP",
-        suggested_display_precision=2,
-        value_fn=lambda d: d.off_peak_cost,
-    ),
-)
-
-
-class TrackedDaySensor(CoordinatorEntity[ConsumptionCoordinator], SensorEntity):
-    """A tracked device's usage on the same settled day as the meter's last full day."""
-
-    _attr_has_entity_name = True
-    entity_description: TrackedDaySensorDescription
-
-    def __init__(self, coordinator: ConsumptionCoordinator, subentry_id: str, device: DeviceInfo, description) -> None:
-        super().__init__(coordinator)
-        self.entity_description = description
-        self._subentry_id = subentry_id
-        self._attr_unique_id = f"tracked_{subentry_id}_{description.key}"
-        self._attr_device_info = device
-
-    @property
-    def available(self) -> bool:
-        return super().available and self._subentry_id in self.coordinator.tracked
-
-    @property
-    def native_value(self) -> float | None:
-        day = self.coordinator.tracked.get(self._subentry_id)
-        return self.entity_description.value_fn(day) if day else None
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any] | None:
-        day = self.coordinator.tracked.get(self._subentry_id)
-        if not day:
-            return None
-        return {
-            "date": day.day.date().isoformat(),
-            "share_of_meter_percent": round(day.share * 100, 1) if day.share is not None else None,
-        }

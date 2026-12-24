@@ -39,91 +39,61 @@ readings itself, assigning each half hour to the band in force when it starts, a
 
 On first run the last 30 days are imported (change this under the integration's options).
 
-**Tracked devices**
+## What each appliance costs
 
-To see what one appliance costs, such as an EV charger or hot tub, open the integration and
-choose **Add tracked device**.
+This integration only reports what EDF knows, and EDF only knows the whole meter. It doesn't
+split your bill between appliances or estimate anything from CT clamps or smart plugs.
 
-- **Main sensor:** use the device's **energy sensor (kWh)** if it has one. Home Assistant
-  keeps its exact hourly change, so past days are exact. A power sensor (W) works too, but
-  its history only keeps an hourly average.
-- **Power sensor (optional):** used only for *Current cost*. Add it if the main sensor is an
-  energy sensor.
+For kWh per appliance, use Home Assistant itself: **Settings → Dashboards → Energy →
+Individual devices**. Add each device's energy sensor, and set **Upstream device** on anything
+a circuit's CT also measures (a hot tub on the house board), so it isn't counted twice.
 
-Each tracked device gets:
+The Energy dashboard doesn't show a cost for individual devices. You can make a running cost
+from two helpers under **Settings → Devices & services → Helpers**, using this integration's
+*Current rate*:
 
-| Sensor | What it shows |
-|---|---|
-| Last full day peak / off-peak energy and cost | The same settled day as the meter's *Last full day*, so the two compare directly. `share_of_meter_percent` shows the device's share of the meter's usage. |
-| Current cost (£/h) | Live power × current rate |
-| Peak / off-peak energy and cost, total cost (live) | Running totals from live readings, for "what has it cost today" |
+1. A **Template sensor** for cost per hour, with unit `GBP/h` and state class *Measurement*
+   (swap in your own entity names; this expects power in W):
 
-The device's peak/off-peak energy and cost are also written to long-term statistics, rebuilt
-from Home Assistant's history and priced at the EDF rate in force at the time. They backfill
-to the start of your EDF supply (up to a year) and update just after every hour, so they appear in
-statistics graphs and the Energy dashboard's individual devices. The history part needs the
-sensor to have long-term statistics (a state class), which most energy and power sensors do.
-None of this calls the EDF API beyond the public tariff rates.
+   ```jinja
+   {{ states('sensor.hot_tub_power') | float / 1000 * states('sensor.YOUR_METER_current_rate') | float }}
+   ```
 
-**Circuits (CT clamps)**
+2. An **Integral sensor** on that template, method *Left Riemann sum*, time unit *Hours*. Its
+   total is the cost in GBP. A **Utility meter** on top gives daily or monthly figures.
 
-If you have CT clamps on your boards, add each one as a tracked device and set **Measures**
-to *A circuit*. All the circuits on a meter should add up to it. Then add anything that a
-circuit's CT also sees (a hot tub on the house board) as *A load inside a circuit* and pick
-its circuit. For example:
-
-| Tracked device | Sensor | Measures | Inside |
-|---|---|---|---|
-| House | house board CT | A circuit | |
-| EV | EV board CT | A circuit | |
-| Spa | hot tub | A load inside a circuit | House |
-
-A circuit's figures leave out the loads inside it, so House is the house without the hot
-tub, and House + Spa + EV add up to the meter with nothing counted twice (in the Energy
-dashboard too).
-
-Until EDF's half hours arrive, the figures are the CTs' own estimate, updated just after
-every hour. Once EDF settles an hour, every circuit on the meter is scaled by the same factor
-so they add up to the meter, and the loads inside scale with their circuit. That hour's
-statistics are rewritten, so graphs switch from the estimate to the settled figures by
-themselves. If the circuits and the meter are more than a factor of two apart for an hour
-(a CT offline, say), that hour is left as measured.
-
-Circuits and loads get the last-full-day sensors and *Current cost* (a circuit's leaves out
-its loads). They don't get the live running totals: the hourly statistics replace them.
+That is an estimate from the device's own readings, so it won't match EDF's figures exactly.
 
 ## Usage card
 
 The integration ships a card, so there's nothing else to install: add **EDF usage** from the
-card picker. It shows daily peak (solid) and off-peak (light) bars for each circuit
-and each load inside it, with a kWh / £ switch in the corner. Days EDF hasn't
-settled yet are striped. Tap a day to see its figures. Devices on their own (not circuits or
-inside one) are shown after the circuits.
+card picker. It shows EDF's own peak (solid) and off-peak (light) use for each day, with a
+kWh / £ switch in the corner. Tap a day to see its figures. It ends on the last day EDF has
+sent data for, usually a day or two ago, and opens on the last complete one.
 
-Everything below can be set in the card's visual editor: tick which bars to show, pick their
-colours and order, and choose up to four hero figures. In YAML:
+Everything can be set in the card's visual editor, or in YAML:
 
 ```yaml
 type: custom:edf-usage-card
 title: Electricity use
 days: 7                  # 3 to 31
 unit: gbp                # start in £ (kwh by default); the switch remembers your choice per device
-day: settled             # open on the last settled day (today by default)
+colour: blue             # blue, green, orange, purple, pink, teal, yellow or any CSS colour
 logo: /local/edf.svg     # optional image in the top right, from your /config/www folder
-figures: [total, House, Spa, EV]   # up to four hero figures, each with its off-peak share
-series:                  # optional: which series to draw, in order, and their colours
-  - id: House
-    colour: blue
-  - id: EV
-    colour: orange
+mpan: "1200000000000"    # only if you have more than one import meter
 ```
 
-`total` in `figures` is the meter itself once a day is settled, so it includes anything not on
-a circuit; before that it adds up the circuits. Leave `figures` out for the default layout:
-the day's total, off-peak and peak, with a breakdown by series below the chart. Colours can be
-`blue`, `green`, `orange`, `purple`, `pink`, `teal`, `yellow` or any CSS colour.
+Costs are EDF's half-hourly readings at your tariff's unit rates; the standing charge isn't
+included.
 
-Costs are energy only; the standing charge isn't split by device.
+## Upgrading from 0.2.x
+
+0.3.0 removes tracked devices and circuits, along with their devices and sensors. The log
+lists the source sensor of each one, so you can add it to the Energy dashboard. Your EDF
+meter statistics carry on as before. Statistics already written for tracked devices
+(`edf_kraken:tracked_...`) are kept but no longer updated, so replace any you had added to
+the Energy dashboard with the device's own energy sensor. The card's old `series`, `figures`
+and `day` options are ignored.
 
 ## Install
 

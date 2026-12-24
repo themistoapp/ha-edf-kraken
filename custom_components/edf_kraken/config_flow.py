@@ -7,22 +7,16 @@ from collections.abc import Mapping
 from typing import Any
 
 import voluptuous as vol
-from homeassistant.components.sensor import SensorDeviceClass
 from homeassistant.config_entries import (
     ConfigEntry,
-    ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
-    ConfigSubentryFlow,
     OptionsFlow,
-    SubentryFlowResult,
 )
-from homeassistant.const import CONF_EMAIL, CONF_NAME, CONF_PASSWORD
+from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
-    EntitySelector,
-    EntitySelectorConfig,
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
@@ -41,21 +35,12 @@ from .const import (
     CONF_API_KEY,
     CONF_AUTH_METHOD,
     CONF_BACKFILL_DAYS,
-    CONF_MPAN,
-    CONF_PARENT,
-    CONF_POWER_ENTITY,
-    CONF_ROLE,
-    CONF_SOURCE_ENTITY,
     CONF_TELEMETRY_INTERVAL,
     DEFAULT_BACKFILL_DAYS,
     DEFAULT_TELEMETRY_INTERVAL,
     DOMAIN,
     MAX_BACKFILL_DAYS,
     MIN_TELEMETRY_INTERVAL,
-    ROLE_CIRCUIT,
-    ROLE_INSIDE,
-    ROLE_STANDALONE,
-    SUBENTRY_TRACKED_DEVICE,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -102,6 +87,7 @@ async def _validate(
 
 class EdfConfigFlow(ConfigFlow, domain=DOMAIN):
     VERSION = 1
+    MINOR_VERSION = 2
 
     def __init__(self) -> None:
         self._credentials: dict[str, Any] = {}
@@ -185,13 +171,6 @@ class EdfConfigFlow(ConfigFlow, domain=DOMAIN):
                 )
         return self.async_show_form(step_id=step_id, data_schema=schema, errors=errors)
 
-    @classmethod
-    @callback
-    def async_get_supported_subentry_types(
-        cls, config_entry: ConfigEntry
-    ) -> dict[str, type[ConfigSubentryFlow]]:
-        return {SUBENTRY_TRACKED_DEVICE: TrackedDeviceSubentryFlow}
-
     @staticmethod
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
@@ -233,75 +212,3 @@ class EdfOptionsFlow(OptionsFlow):
                 }
             ),
         )
-
-
-class TrackedDeviceSubentryFlow(ConfigSubentryFlow):
-    """Add a device (EV charger, hot tub...) whose usage is split by tariff band."""
-
-    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> SubentryFlowResult:
-        return await self._step("user", user_input)
-
-    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> SubentryFlowResult:
-        return await self._step("reconfigure", user_input)
-
-    async def _step(self, step_id: str, user_input: dict[str, Any] | None) -> SubentryFlowResult:
-        entry = self._get_entry()
-        if entry.state is not ConfigEntryState.LOADED:
-            return self.async_abort(reason="not_loaded")
-        meters = [p.mpan for p in entry.runtime_data.account.data.meter_points if not p.is_export]
-        if not meters:
-            return self.async_abort(reason="no_meters")
-        own_id = self._get_reconfigure_subentry().subentry_id if step_id == "reconfigure" else None
-        circuits = {
-            s.subentry_id: s.title
-            for s in entry.get_subentries_of_type(SUBENTRY_TRACKED_DEVICE)
-            if s.data.get(CONF_ROLE) == ROLE_CIRCUIT and s.subentry_id != own_id
-        }
-        errors: dict[str, str] = {}
-        if user_input is not None:
-            data = {CONF_MPAN: meters[0], **user_input}
-            role = data.get(CONF_ROLE, ROLE_STANDALONE)
-            if role == ROLE_INSIDE:
-                if data.get(CONF_PARENT) not in circuits:
-                    errors[CONF_PARENT] = "parent_required"
-                else:
-                    # A load is on its circuit's meter.
-                    data[CONF_MPAN] = entry.subentries[data[CONF_PARENT]].data[CONF_MPAN]
-            else:
-                data.pop(CONF_PARENT, None)
-            if not errors:
-                if step_id == "reconfigure":
-                    return self.async_update_and_abort(
-                        entry, self._get_reconfigure_subentry(), title=data[CONF_NAME], data=data
-                    )
-                return self.async_create_entry(title=data[CONF_NAME], data=data)
-
-        current = user_input or (dict(self._get_reconfigure_subentry().data) if step_id == "reconfigure" else {})
-        fields: dict[Any, Any] = {
-            vol.Required(CONF_NAME, default=current.get(CONF_NAME, vol.UNDEFINED)): TextSelector(),
-            vol.Required(CONF_SOURCE_ENTITY, default=current.get(CONF_SOURCE_ENTITY, vol.UNDEFINED)): EntitySelector(
-                EntitySelectorConfig(
-                    domain="sensor",
-                    device_class=[SensorDeviceClass.ENERGY, SensorDeviceClass.POWER],
-                )
-            ),
-            vol.Optional(
-                CONF_POWER_ENTITY,
-                description={"suggested_value": current.get(CONF_POWER_ENTITY)},
-            ): EntitySelector(EntitySelectorConfig(domain="sensor", device_class=SensorDeviceClass.POWER)),
-            vol.Required(CONF_ROLE, default=current.get(CONF_ROLE, ROLE_STANDALONE)): SelectSelector(
-                SelectSelectorConfig(
-                    options=[ROLE_STANDALONE, ROLE_CIRCUIT, ROLE_INSIDE], translation_key=CONF_ROLE
-                )
-            ),
-            vol.Optional(
-                CONF_PARENT, description={"suggested_value": current.get(CONF_PARENT)}
-            ): SelectSelector(
-                SelectSelectorConfig(options=[{"value": k, "label": v} for k, v in circuits.items()])
-            ),
-        }
-        if len(meters) > 1:
-            fields[vol.Required(CONF_MPAN, default=current.get(CONF_MPAN, meters[0]))] = SelectSelector(
-                SelectSelectorConfig(options=meters)
-            )
-        return self.async_show_form(step_id=step_id, data_schema=vol.Schema(fields), errors=errors)

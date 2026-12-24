@@ -2,30 +2,26 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, Platform
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers import config_validation as cv
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.event import async_track_utc_time_change
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.loader import async_get_integration
 
 from .api import EdfClient
-from .circuits import grouped_ids
 from .const import (
     CONF_ACCOUNT_NUMBER,
     CONF_API_KEY,
     CONF_BACKFILL_DAYS,
-    CONF_MPAN,
-    CONF_POWER_ENTITY,
-    CONF_SOURCE_ENTITY,
     CONF_TELEMETRY_INTERVAL,
     DEFAULT_BACKFILL_DAYS,
     DEFAULT_TELEMETRY_INTERVAL,
@@ -37,14 +33,14 @@ from .coordinator import (
     ConsumptionCoordinator,
     RatesCoordinator,
     TelemetryCoordinator,
+    statistics_version_store,
 )
-from .tracker import DeviceTracker
 from .websocket import async_register as async_register_websocket
 
+_LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.BINARY_SENSOR, Platform.SENSOR]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 CARD_URL = f"/{DOMAIN}/edf-usage-card.js"
-LIVE_TOTAL_KEYS = ("peak_energy", "off_peak_energy", "peak_cost", "off_peak_cost", "total_cost")
 
 
 @dataclass
@@ -54,7 +50,6 @@ class EdfRuntimeData:
     rates: RatesCoordinator
     consumption: ConsumptionCoordinator
     telemetry: dict[str, TelemetryCoordinator] = field(default_factory=dict)
-    trackers: dict[str, DeviceTracker] = field(default_factory=dict)
 
 
 type EdfConfigEntry = ConfigEntry[EdfRuntimeData]
@@ -71,6 +66,30 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         await hass.http.async_register_static_paths([StaticPathConfig(CARD_URL, str(path), cache_headers=False)])
         version = (await async_get_integration(hass, DOMAIN)).version
         add_extra_js_url(hass, f"{CARD_URL}?v={version}")
+    return True
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: EdfConfigEntry) -> bool:
+    """1.2: tracked devices and circuits are gone, so everything left comes from EDF.
+
+    Removing a subentry removes its device and sensors. Statistics already
+    written for it are left alone, so past days aren't lost without asking.
+    """
+    if entry.version > 1:
+        return False
+    if entry.minor_version < 2:
+        for subentry in list(entry.subentries.values()):
+            if subentry.subentry_type != SUBENTRY_TRACKED_DEVICE:
+                continue
+            _LOGGER.warning(
+                "Tracked device %s was removed: this integration now only uses EDF's own data. "
+                "To keep following it, add %s to the Energy dashboard's individual devices",
+                subentry.title,
+                subentry.data.get("source_entity"),
+            )
+            await Store(hass, 1, f"{DOMAIN}.tracker.{subentry.subentry_id}").async_remove()
+            hass.config_entries.async_remove_subentry(entry, subentry.subentry_id)
+        hass.config_entries.async_update_entry(entry, minor_version=2)
     return True
 
 
@@ -119,15 +138,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: EdfConfigEntry) -> bool:
 
     entry.async_on_unload(account.async_add_listener(_account_updated))
 
-    # Home Assistant compiles each hour's statistics just after the hour, so a
-    # few minutes later tracked devices can catch up without asking EDF.
-    @callback
-    def _hourly(_now) -> None:
-        entry.async_create_background_task(
-            hass, consumption.async_update_devices(), "edf_kraken tracked devices"
-        )
-
-    entry.async_on_unload(async_track_utc_time_change(hass, _hourly, minute=5, second=0))
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
 
     # The latest half-hour sensor was removed in 0.1.2.
@@ -137,30 +147,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: EdfConfigEntry) -> bool:
             "sensor", DOMAIN, f"{account.account_number}_electricity_{point.mpan}_latest_reading"
         ):
             registry.async_remove(entity_id)
-
-    # 0.2.0 gave each circuit a separate "Rest of" device, and circuits and the
-    # loads inside them had live running totals; 0.2.1 drops both.
-    devices = dr.async_get(hass)
-    grouped = grouped_ids(entry.subentries.values())
-    for device in dr.async_entries_for_config_entry(devices, entry.entry_id):
-        if any(domain == DOMAIN and ident.startswith("tracked_remainder_") for domain, ident in device.identifiers):
-            devices.async_remove_device(device.id)
-    for subentry_id in grouped:
-        for key in LIVE_TOTAL_KEYS:
-            if entity_id := registry.async_get_entity_id("sensor", DOMAIN, f"tracked_{subentry_id}_{key}"):
-                registry.async_remove(entity_id)
-
-    for subentry in entry.get_subentries_of_type(SUBENTRY_TRACKED_DEVICE):
-        tracker = DeviceTracker(
-            hass,
-            rates,
-            subentry.subentry_id,
-            subentry.data[CONF_SOURCE_ENTITY],
-            subentry.data[CONF_MPAN],
-            subentry.data.get(CONF_POWER_ENTITY),
-        )
-        entry.async_on_unload(await tracker.async_start())
-        runtime.trackers[subentry.subentry_id] = tracker
 
     entry.runtime_data = runtime
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -172,8 +158,7 @@ async def _async_options_updated(hass: HomeAssistant, entry: EdfConfigEntry) -> 
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: EdfConfigEntry) -> None:
-    for subentry in entry.subentries.values():
-        await DeviceTracker.async_remove_storage(hass, subentry.subentry_id)
+    await statistics_version_store(hass, entry.entry_id).async_remove()
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: EdfConfigEntry) -> bool:

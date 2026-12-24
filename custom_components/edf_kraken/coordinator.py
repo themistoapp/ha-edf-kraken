@@ -2,31 +2,25 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from typing import Any
 
 from homeassistant.components.recorder import get_instance
-from homeassistant.config_entries import ConfigEntry, ConfigSubentry
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
-from . import circuits, device_history
 from .api import TELEMETRY_UNAVAILABLE_CODES, EdfApiError, EdfAuthError, EdfClient, EdfError
 from .const import (
     ACCOUNT_INTERVAL,
-    CONF_MPAN,
-    CONF_SOURCE_ENTITY,
     CONSUMPTION_INTERVAL,
     DOMAIN,
-    MAX_BACKFILL_DAYS,
     RATES_INTERVAL,
-    SUBENTRY_TRACKED_DEVICE,
     SUMMARY_LOOKBACK_DAYS,
     TELEMETRY_BACKOFF,
     TELEMETRY_MAX_FAILURES,
@@ -44,11 +38,15 @@ from .models import (
     rate_at,
 )
 from .statistics import all_statistic_ids, async_import_statistics, async_last_imported
-from .statistics import statistic_id as meter_statistic_id
 
 _LOGGER = logging.getLogger(__name__)
-# Bump to clear and re-import every statistic this integration writes.
+# Bump to clear and re-import every meter statistic this integration writes.
 STATISTICS_VERSION = 2
+
+
+def statistics_version_store(hass: HomeAssistant, entry_id: str) -> Store[dict[str, Any]]:
+    """Which version wrote the statistics. The key's name is from 0.2.x, kept so upgrading doesn't re-import."""
+    return Store(hass, 1, f"{DOMAIN}.circuits.{entry_id}")
 
 
 class EdfCoordinator[T](DataUpdateCoordinator[T]):
@@ -148,18 +146,6 @@ class ConsumptionSummary:
     previous_day_off_peak_cost: float | None = None  # GBP
 
 
-@dataclass
-class TrackedDay:
-    """A tracked device's usage on the meter's last full day."""
-
-    day: datetime
-    peak_kwh: float
-    off_peak_kwh: float
-    peak_cost: float  # GBP
-    off_peak_cost: float  # GBP
-    share: float | None  # fraction of the meter's usage that day
-
-
 class ConsumptionCoordinator(EdfCoordinator[dict[str, ConsumptionSummary]]):
     """Half-hourly smart meter consumption.
 
@@ -172,11 +158,8 @@ class ConsumptionCoordinator(EdfCoordinator[dict[str, ConsumptionSummary]]):
         super().__init__(hass, entry, client, "consumption", CONSUMPTION_INTERVAL)
         self.account = account
         self.backfill_days = backfill_days
-        self.tracked: dict[str, TrackedDay] = {}
-        self._devices_lock = asyncio.Lock()
-        # Per meter: the circuit layout last written and how far the meter was settled then.
-        self._marks_store: Store[dict[str, Any]] = Store(hass, 1, f"{DOMAIN}.circuits.{entry.entry_id}")
-        self._marks: dict[str, Any] | None = None
+        self._version_store = statistics_version_store(hass, entry.entry_id)
+        self._version_checked = False
 
     async def _fetch(self) -> dict[str, ConsumptionSummary]:
         await self._rebuild_if_outdated()
@@ -185,12 +168,6 @@ class ConsumptionCoordinator(EdfCoordinator[dict[str, ConsumptionSummary]]):
             if not point.serial:
                 continue
             result[point.mpan] = await self._fetch_point(point)
-        async with self._devices_lock:
-            try:
-                await self._update_devices(result)
-            except Exception:
-                # Tracked devices must never stop the meter's own figures updating.
-                _LOGGER.exception("Updating tracked devices failed")
         return result
 
     async def _rebuild_if_outdated(self) -> None:
@@ -199,180 +176,18 @@ class ConsumptionCoordinator(EdfCoordinator[dict[str, ConsumptionSummary]]):
         Version 2: Standard Variable's Direct Debit and non-Direct Debit prices
         were read as two bands, so its days were split into peak and off-peak.
         """
-        if self._marks is None:
-            self._marks = await self._marks_store.async_load() or {}
-        if self._marks.get("_version") == STATISTICS_VERSION:
+        if self._version_checked:
+            return
+        stored = await self._version_store.async_load() or {}
+        if stored.get("_version") == STATISTICS_VERSION:
+            self._version_checked = True
             return
         ids = [stat_id for point in self.account.data.meter_points for stat_id in all_statistic_ids(point)]
-        ids += [
-            device_history.statistic_id(subentry.subentry_id, kind)
-            for subentry in self.config_entry.get_subentries_of_type(SUBENTRY_TRACKED_DEVICE)
-            for kind in device_history.KINDS
-        ]
         recorder = get_instance(self.hass)
         recorder.async_clear_statistics(ids)
         await recorder.async_block_till_done()
-        # Circuits rebuild from scratch too.
-        self._marks = {"_version": STATISTICS_VERSION}
-        await self._marks_store.async_save(self._marks)
-
-    async def async_update_devices(self) -> None:
-        """Bring tracked devices up to the last complete hour, between meter fetches."""
-        if self.data is None:
-            return
-        async with self._devices_lock:
-            try:
-                await self._update_devices(self.data)
-            except EdfError as err:
-                _LOGGER.debug("Tracked device update skipped: %s", err)
-                return
-            except Exception:
-                _LOGGER.exception("Updating tracked devices failed")
-                return
-        self.async_update_listeners()
-
-    async def _update_devices(self, meters: dict[str, ConsumptionSummary]) -> None:
-        subentries = list(self.config_entry.get_subentries_of_type(SUBENTRY_TRACKED_DEVICE))
-        grouped = circuits.grouped_ids(subentries)
-        tracked: dict[str, TrackedDay] = {}
-        for subentry in subentries:
-            if subentry.subentry_id in grouped:
-                continue
-            point = self._point(subentry.data[CONF_MPAN])
-            if point is None:
-                continue
-            day = await self._update_tracked(
-                subentry.subentry_id, subentry.title, subentry.data[CONF_SOURCE_ENTITY], point, meters.get(point.mpan)
-            )
-            if day:
-                tracked[subentry.subentry_id] = day
-        for point in self.account.data.meter_points:
-            if not point.is_export:
-                tracked.update(await self._update_circuits(point, meters.get(point.mpan), subentries))
-        self.tracked = tracked
-
-    def _point(self, mpan: str) -> MeterPoint | None:
-        return next((p for p in self.account.data.meter_points if p.mpan == mpan), None)
-
-    async def _update_circuits(
-        self, point: MeterPoint, meter: ConsumptionSummary | None, subentries: list[ConfigSubentry]
-    ) -> dict[str, TrackedDay]:
-        """Rewrite this meter's circuits from the first hour that may have changed."""
-        board = circuits.layout(subentries, point.mpan)
-        if self._marks is None:
-            self._marks = await self._marks_store.async_load() or {}
-        mark = self._marks.get(point.mpan, {})
-        if not board:
-            if mark:
-                self._clear(mark.get("series", []))
-                self._marks.pop(point.mpan)
-                await self._marks_store.async_save(self._marks)
-            return {}
-
-        now = dt_util.utcnow()
-        this_hour = now.replace(minute=0, second=0, microsecond=0)
-        supply_start = point.agreements[0].valid_from if point.agreements else this_hour
-        backfill_start = max(supply_start, this_hour - timedelta(days=MAX_BACKFILL_DAYS))
-        layout_sig = circuits.signature(board)
-        bases = circuits.series_ids(board)
-        recorder = get_instance(self.hass)
-        if mark.get("layout") != layout_sig:
-            # New or changed circuits: rebuild everything.
-            self._clear(mark.get("series", []))
-            rewrite_from = backfill_start
-        else:
-            ends = [await device_history.async_last_imported(self.hass, base) for base in bases]
-            rewrite_from = backfill_start if None in ends else min(ends)
-            if mark.get("settled_to"):
-                # Hours written before EDF had them may be settled now.
-                rewrite_from = min(rewrite_from, dt_util.parse_datetime(mark["settled_to"]))
-            rewrite_from = max(rewrite_from, backfill_start)
-        # The meter's statistics from this run (and any clear) must be in before reading.
-        await recorder.async_block_till_done()
-
-        day_start = meter.previous_day if meter else None
-        fetch_from = min(rewrite_from, day_start) if day_start else rewrite_from
-        if fetch_from >= this_hour:
-            return {}
-        measured: dict[str, dict[datetime, float]] = {}
-        for member in [m for c in board for m in (c, *c.loads)]:
-            kind = await device_history.async_source_kind(self.hass, member.entity_id)
-            if kind is None:
-                _LOGGER.warning("%s has no long-term statistics; counted as zero", member.entity_id)
-                continue
-            measured[member.subentry_id] = dict(
-                await device_history.async_hourly_kwh(self.hass, member.entity_id, kind, fetch_from, this_hour)
-            )
-        meter_hours = dict(
-            await device_history.async_hourly_kwh(
-                self.hass, meter_statistic_id(point, "energy"), "energy", fetch_from, this_hour
-            )
-        )
-        settled_to = await async_last_imported(self.hass, point)
-        hours, _scaled = circuits.reconcile(board, measured, meter_hours, settled_to, fetch_from, this_hour)
-
-        rates = await self._historic_rates(point, fetch_from, now)
-        names = {}
-        for c in board:
-            names[c.subentry_id] = c.name
-            names.update({load.subentry_id: load.name for load in c.loads})
-        tracked: dict[str, TrackedDay] = {}
-        for base, kwh in hours.items():
-            priced = device_history.price_hours(
-                kwh,
-                lambda moment: _rate_for(point, rates, moment),
-                lambda moment: _band_for(point, rates, moment),
-            )
-            await device_history.async_rewrite(self.hass, base, names[base], [p for p in priced if p[0] >= rewrite_from])
-            if day_start and (day := _tracked_day(priced, day_start, meter)):
-                tracked[base] = day
-
-        self._marks[point.mpan] = {
-            "layout": layout_sig,
-            "series": bases,
-            "settled_to": settled_to.isoformat() if settled_to else None,
-        }
-        await self._marks_store.async_save(self._marks)
-        return tracked
-
-    def _clear(self, bases: list[str]) -> None:
-        if bases:
-            get_instance(self.hass).async_clear_statistics(
-                [device_history.statistic_id(base, kind) for base in bases for kind in device_history.KINDS]
-            )
-
-    async def _update_tracked(
-        self, subentry_id: str, name: str, entity_id: str, point: MeterPoint, meter: ConsumptionSummary | None
-    ) -> TrackedDay | None:
-        """Bring a tracked device's statistics up to date and total its last full day."""
-        kind = await device_history.async_source_kind(self.hass, entity_id)
-        if kind is None:
-            _LOGGER.debug("%s has no long-term statistics; history not available", entity_id)
-            return None
-        now = dt_util.utcnow()
-        this_hour = now.replace(minute=0, second=0, microsecond=0)
-        # Backfill as far as the EDF supply goes (capped), then carry on hourly.
-        supply_start = point.agreements[0].valid_from if point.agreements else this_hour
-        start = await device_history.async_last_imported(self.hass, subentry_id)
-        if start is None:
-            start = max(supply_start, this_hour - timedelta(days=MAX_BACKFILL_DAYS))
-        day_start = meter.previous_day if meter else None
-        fetch_from = min(start, day_start) if day_start else start
-        if fetch_from >= this_hour:
-            return None
-
-        hours = await device_history.async_hourly_kwh(self.hass, entity_id, kind, fetch_from, this_hour)
-        rates = await self._historic_rates(point, fetch_from, now)
-        priced = device_history.price_hours(
-            hours,
-            lambda moment: _rate_for(point, rates, moment),
-            lambda moment: _band_for(point, rates, moment),
-        )
-        await device_history.async_import(self.hass, subentry_id, name, [p for p in priced if p[0] >= start])
-
-        if not day_start:
-            return None
-        return _tracked_day(priced, day_start, meter)
+        await self._version_store.async_save({"_version": STATISTICS_VERSION})
+        self._version_checked = True
 
     async def _fetch_point(self, point: MeterPoint) -> ConsumptionSummary:
         now = dt_util.now(UK_TZ)
@@ -458,27 +273,6 @@ class ConsumptionCoordinator(EdfCoordinator[dict[str, ConsumptionSummary]]):
                 ),
             }
         return rates
-
-
-def _tracked_day(
-    priced: list[tuple[datetime, dict[str, float]]], day_start: datetime, meter: ConsumptionSummary | None
-) -> TrackedDay:
-    """Total priced hours over the meter's last full day."""
-    day_end = datetime.combine(day_start.date() + timedelta(days=1), time(), tzinfo=UK_TZ)
-    totals = dict.fromkeys(device_history.KINDS, 0.0)
-    for hour, values in priced:
-        if day_start <= hour < day_end:
-            for key, value in values.items():
-                totals[key] += value
-    device_kwh = totals["peak_energy"] + totals["off_peak_energy"]
-    return TrackedDay(
-        day=day_start,
-        peak_kwh=round(totals["peak_energy"], 3),
-        off_peak_kwh=round(totals["off_peak_energy"], 3),
-        peak_cost=round(totals["peak_cost"], 2),
-        off_peak_cost=round(totals["off_peak_cost"], 2),
-        share=round(device_kwh / meter.previous_day_kwh, 3) if meter and meter.previous_day_kwh else None,
-    )
 
 
 def _latest_complete_day(

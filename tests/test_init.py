@@ -1,12 +1,14 @@
 """Set the integration up against a mocked client and check the entities."""
 
 from datetime import timedelta
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.components.recorder.statistics import statistics_during_period
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import ConfigEntryState, ConfigSubentryData
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
@@ -38,11 +40,9 @@ def entry(hass):
 
 @pytest.fixture
 def mock_client():
-    now = dt_util.utcnow()
-
     async def get_consumption(mpan, serial, period_from, period_to=None):
         # Data runs up to midnight UTC today, like the real feed's lag.
-        end = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        end = dt_util.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
         return consumption(period_from, end)
 
     with (
@@ -164,3 +164,69 @@ async def test_last_full_day_uses_lagged_data(hass, freezer, entry, mock_client)
     summary = entry.runtime_data.consumption.data[MPAN]
     assert summary.previous_day.date().isoformat() == "2026-10-22"
     assert summary.previous_day_kwh == pytest.approx(12.0)
+
+
+async def test_upgrade_removes_tracked_devices_and_keeps_meter_statistics(hass, hass_storage, freezer, mock_client):
+    freezer.move_to("2026-10-24T11:10:00+00:00")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=ACCOUNT_NUMBER,
+        version=1,
+        minor_version=1,
+        data={CONF_AUTH_METHOD: AUTH_API_KEY, CONF_API_KEY: "k", CONF_ACCOUNT_NUMBER: ACCOUNT_NUMBER},
+        subentries_data=[
+            ConfigSubentryData(
+                data={"name": "Spa", "source_entity": "sensor.spa", "mpan": MPAN},
+                subentry_type="tracked_device",
+                title="Spa",
+                unique_id=None,
+                subentry_id="spa",
+            )
+        ],
+    )
+    entry.add_to_hass(hass)
+    device = dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id, config_subentry_id="spa", identifiers={(DOMAIN, "tracked_spa")}
+    )
+    er.async_get(hass).async_get_or_create(
+        "sensor", DOMAIN, "tracked_spa_current_cost",
+        config_entry=entry, config_subentry_id="spa", device_id=device.id,
+    )
+    for key, data in (
+        (f"{DOMAIN}.tracker.spa", {"peak_kwh": 1.0}),
+        (f"{DOMAIN}.circuits.{entry.entry_id}", {"_version": 2, MPAN: {"layout": "x", "series": ["spa"]}}),
+    ):
+        hass_storage[key] = {"version": 1, "minor_version": 1, "key": key, "data": data}
+
+    with patch("homeassistant.components.recorder.Recorder.async_clear_statistics") as clear:
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.minor_version == 2
+    assert not entry.subentries
+    assert dr.async_get(hass).async_get(device.id) is None
+    assert er.async_get(hass).async_get_entity_id("sensor", DOMAIN, "tracked_spa_current_cost") is None
+    assert f"{DOMAIN}.tracker.spa" not in hass_storage
+    clear.assert_not_called()
+
+
+async def test_usage_websocket_is_meter_only(hass, freezer, entry, mock_client):
+    from custom_components.edf_kraken.websocket import ws_usage
+
+    freezer.move_to("2026-10-24T11:10:00+00:00")
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await async_wait_recording_done(hass)
+    connection = MagicMock()
+    ws_usage(hass, connection, {"id": 1, "type": f"{DOMAIN}/usage"})
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert connection.send_result.call_args[0][1] == {
+        "meters": [
+            {
+                "mpan": MPAN,
+                "id": f"{DOMAIN}:electricity_{MPAN}_consumption".lower(),
+                "settled_to": "2026-10-24T00:00:00+00:00",
+            }
+        ]
+    }
