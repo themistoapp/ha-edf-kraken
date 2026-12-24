@@ -230,3 +230,43 @@ async def test_usage_websocket_is_meter_only(hass, freezer, entry, mock_client):
             }
         ]
     }
+
+
+async def test_get_rates_returns_past_rates_with_bands(hass, freezer, entry, mock_client):
+    freezer.move_to("2026-10-24T11:10:00+00:00")
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    entity_id = er.async_get(hass).async_get_entity_id(
+        "sensor", DOMAIN, f"{ACCOUNT_NUMBER}_electricity_{MPAN}_current_rate"
+    )
+
+    async def get(start, end):
+        return await hass.services.async_call(
+            DOMAIN, "get_rates", {"entity_id": entity_id, "start": start, "end": end},
+            blocking=True, return_response=True,
+        )
+
+    result = await get("2026-10-01T10:00:00+00:00", "2026-10-02T10:00:00+00:00")
+    assert result["currency"] == "GBP"
+    assert [(r["start"][:16], r["price"], r["off_peak"]) for r in result["rates"]] == [
+        ("2026-10-01T10:00", 0.37207, False),
+        ("2026-10-01T22:00", 0.0666, True),
+        ("2026-10-02T05:00", 0.37207, False),
+    ]
+    assert result["rates"][-1]["end"] == "2026-10-02T10:00:00+00:00"
+    # Nothing before the supply started.
+    assert (await get("2026-09-19T10:00:00+00:00", "2026-09-20T10:00:00+00:00"))["rates"][0]["start"] == (
+        "2026-09-19T23:00:00+00:00"
+    )
+
+
+def test_price_change_between_days_is_not_a_band():
+    from datetime import datetime
+
+    from custom_components.edf_kraken.const import UK_TZ
+    from custom_components.edf_kraken.models import Rate
+    from custom_components.edf_kraken.services import _off_peak
+
+    change, end = datetime(2026, 10, 1, tzinfo=UK_TZ), datetime(2026, 11, 1, tzinfo=UK_TZ)
+    rates = [Rate(datetime(2026, 9, 1, tzinfo=UK_TZ), change, 24.0), Rate(change, end, 26.0)]
+    assert [_off_peak(rates, r.start) for r in rates] == [None, None]

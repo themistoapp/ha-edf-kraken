@@ -35,6 +35,7 @@ from .coordinator import (
     TelemetryCoordinator,
     statistics_version_store,
 )
+from .services import async_register as async_register_services
 from .websocket import async_register as async_register_websocket
 
 _LOGGER = logging.getLogger(__name__)
@@ -57,6 +58,7 @@ type EdfConfigEntry = ConfigEntry[EdfRuntimeData]
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     async_register_websocket(hass)
+    async_register_services(hass)
     # The usage card ships with the integration, so it loads on every dashboard without a separate install.
     if hass.http is not None and "frontend" in hass.config.components:
         from homeassistant.components.frontend import add_extra_js_url

@@ -1,0 +1,7 @@
+{
+  "services": {
+    "get_rates": {
+      "service": "mdi:cash-clock"
+    }
+  }
+}

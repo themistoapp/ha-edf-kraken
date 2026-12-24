@@ -147,5 +147,25 @@
         "name": "Last full day off-peak cost"
       }
     }
+  },
+  "services": {
+    "get_rates": {
+      "name": "Get rates",
+      "description": "Returns your EDF unit rates for a period, including past tariffs, in GBP/kWh.",
+      "fields": {
+        "entity_id": {
+          "name": "Meter sensor",
+          "description": "Any sensor of the EDF meter, such as Current rate."
+        },
+        "start": {
+          "name": "Start",
+          "description": "Start of the period."
+        },
+        "end": {
+          "name": "End",
+          "description": "End of the period."
+        }
+      }
+    }
   }
 }

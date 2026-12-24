@@ -48,21 +48,14 @@ For kWh per appliance, use Home Assistant itself: **Settings → Dashboards → 
 Individual devices**. Add each device's energy sensor, and set **Upstream device** on anything
 a circuit's CT also measures (a hot tub on the house board), so it isn't counted twice.
 
-The Energy dashboard doesn't show a cost for individual devices. You can make a running cost
-from two helpers under **Settings → Devices & services → Helpers**, using this integration's
-*Current rate*:
+The Energy dashboard doesn't show a cost for individual devices. The separate **Device
+Costs** integration does that: it prices each device's own readings, past ones included, at
+the rates this integration knows. Those are estimates from your sensors, so they're kept
+apart from EDF's figures.
 
-1. A **Template sensor** for cost per hour, with unit `GBP/h` and state class *Measurement*
-   (swap in your own entity names; this expects power in W):
-
-   ```jinja
-   {{ states('sensor.hot_tub_power') | float / 1000 * states('sensor.YOUR_METER_current_rate') | float }}
-   ```
-
-2. An **Integral sensor** on that template, method *Left Riemann sum*, time unit *Hours*. Its
-   total is the cost in GBP. A **Utility meter** on top gives daily or monthly figures.
-
-That is an estimate from the device's own readings, so it won't match EDF's figures exactly.
+It gets past prices from the `edf_kraken.get_rates` action, which you can use too. Give it
+any sensor of the meter with a start and end, and it returns each unit rate in that period
+(GBP/kWh), from the tariff you were on at the time, and whether it was off-peak.
 
 ## Usage card
 
