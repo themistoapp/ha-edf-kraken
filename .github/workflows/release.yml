@@ -1,0 +1,23 @@
+name: Release
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  # Releases by itself when main reaches a version in manifest.json that has no tag yet:
+  # the tag (v + the version) and the release are made here, on the commit just pushed.
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: tag
+        run: |
+          tag="v$(python3 -c "import json;print(json.load(open('custom_components/edf_kraken/manifest.json'))['version'])")"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then echo "$tag is already released"; else echo "name=$tag" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.tag.outputs.name
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
