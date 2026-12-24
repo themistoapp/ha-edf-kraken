@@ -178,7 +178,7 @@ class EdfUsageCard extends HTMLElement {
     const share = (v) => `${all > 0 ? Math.round((v / all) * 100) : 0}% of the day`;
     const figs = `<div class="stats">
         <div><div class="lab">${esc(label)}</div><div class="big">${esc(this._fmt(all))}${small}</div>
-          <div class="note">${complete ? "EDF meter data" : `Data to ${esc(until)}`}</div></div>
+          ${complete ? "" : `<div class="note">Data to ${esc(until)}</div>`}</div>
         <div><div class="lab">Off-peak</div><div class="big sm">${esc(this._fmt(off))}${small}</div>
           <div class="note">${share(off)}</div></div>
         <div><div class="lab">Peak</div><div class="big sm">${esc(this._fmt(peak))}${small}</div>
