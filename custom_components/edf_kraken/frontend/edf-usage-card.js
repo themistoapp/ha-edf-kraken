@@ -190,6 +190,9 @@ class EdfUsageCard extends HTMLElement {
     const max = niceMax(Math.max(...days.map((d) => this._value(d, "peak") + this._value(d, "off_peak")), 0));
     const Y = (v) => T + (H - T - B) * (1 - v / max);
     const slot = (W - L) / days.length, barW = Math.min(slot * 0.6, 36);
+    // Day labels only as often as they fit, counted back from the newest. The chosen day always has its own.
+    const numbers = days.length > 10, every = Math.ceil((numbers ? 26 : 34) / slot), chosen = days.indexOf(sel);
+    const labelled = (i) => i === chosen || ((days.length - 1 - i) % every === 0 && Math.abs(i - chosen) >= every);
     const parts = [];
     for (let i = 0; i <= 2; i++) {
       const v = (max / 2) * i, y = Y(v);
@@ -204,7 +207,7 @@ class EdfUsageCard extends HTMLElement {
       parts.push(`<g data-day="${d}" class="day ${d === sel ? "sel" : ""}"><rect class="hit" x="${L + slot * di}" y="0" width="${slot}" height="${H}" rx="8"/>`);
       if (offV > 0) parts.push(`<rect x="${x}" y="${yOff}" width="${barW}" height="${Math.max(base - yOff, 1)}" rx="1.5" fill="${esc(colour)}" fill-opacity=".45"/>`);
       if (peakV > 0) parts.push(`<rect x="${x}" y="${yTop}" width="${barW}" height="${Math.max(yOff - yTop, 1)}" rx="1.5" fill="${esc(colour)}"/>`);
-      const lab = new Date(d).toLocaleDateString(undefined, days.length > 10 ? { day: "numeric" } : { weekday: "short" });
+      const lab = labelled(di) ? new Date(d).toLocaleDateString(undefined, numbers ? { day: "numeric" } : { weekday: "short" }) : "";
       parts.push(`<text class="ax ${d === sel ? "on" : ""}" x="${L + slot * (di + 0.5)}" y="${H - 4}" text-anchor="middle">${esc(lab)}</text></g>`);
     });
     const chart = `<div class="chart"><svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Daily use">${parts.join("")}</svg></div>`;
