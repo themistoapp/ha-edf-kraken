@@ -64,11 +64,9 @@ card picker. It shows EDF's own peak (solid) and off-peak (light) use for each d
 kWh / £ switch at the bottom. Tap a day to see its figures. It ends on the last day EDF has
 sent data for, usually a day or two ago, and opens on the last complete one.
 
-The title bar shows when new data arrived, with a green tick while EDF can be reached and a red
-cross if the latest check failed. The text turns amber after three days with nothing new. Point at
-or tap it for how recent the latest reading is. EDF doesn't say when it
-publishes readings, so the time is when the integration first saw them; it checks every half hour,
-and starts counting from the first new data after you install 0.4.0.
+The title bar shows when the data last changed, such as *Updated at 06:40 25/12*. EDF doesn't say when
+it publishes readings, so this is when the integration first saw new ones; it checks every half hour.
+Nothing shows there until the first new data after you install 0.4.0.
 
 It's always dark, to match the NSP cards in [Halo Cards](https://github.com/themistoapp/halo-cards).
 
