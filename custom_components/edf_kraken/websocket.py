@@ -25,7 +25,7 @@ def _prefix(stat_id: str) -> str:
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/usage"})
 @websocket_api.async_response
 async def ws_usage(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
-    """Every import meter, and how far EDF's data for it reaches."""
+    """Every import meter, how far EDF's data for it reaches and when it last grew."""
     meters = []
     for entry in hass.config_entries.async_loaded_entries(DOMAIN):
         runtime = entry.runtime_data
@@ -34,11 +34,15 @@ async def ws_usage(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
                 continue
             # From the meter's statistics, so it's right even before the first update finishes.
             settled_to = await async_last_imported(hass, point)
+            arrived, checked = await runtime.consumption.async_arrived(point.mpan), runtime.consumption.last_checked
             meters.append(
                 {
                     "mpan": point.mpan,
                     "id": _prefix(statistic_id(point, "peak_energy")),
                     "settled_to": settled_to.isoformat() if settled_to else None,
+                    "arrived": arrived.isoformat() if arrived else None,
+                    "checked": checked.isoformat() if checked else None,
+                    "ok": runtime.consumption.last_update_success,
                 }
             )
     connection.send_result(msg["id"], {"meters": meters})

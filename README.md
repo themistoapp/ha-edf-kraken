@@ -61,8 +61,14 @@ any sensor of the meter with a start and end, and it returns each unit rate in t
 
 The integration ships a card, so there's nothing else to install: add **EDF usage** from the
 card picker. It shows EDF's own peak (solid) and off-peak (light) use for each day, with a
-kWh / £ switch in the corner. Tap a day to see its figures. It ends on the last day EDF has
+kWh / £ switch at the bottom. Tap a day to see its figures. It ends on the last day EDF has
 sent data for, usually a day or two ago, and opens on the last complete one.
+
+The title bar shows when new data arrived, with a green tick while EDF can be reached and a red
+cross if the latest check failed. The text turns amber after three days with nothing new. Point at
+or tap it for how far the data reaches and when it was last checked. EDF doesn't say when it
+publishes readings, so the time is when the integration first saw them; it checks every half hour,
+and starts counting from the first new data after you install 0.4.0.
 
 It's always dark, to match the NSP cards in [Halo Cards](https://github.com/themistoapp/halo-cards).
 
@@ -74,7 +80,7 @@ title: Electricity use
 days: 7                  # 3 to 31
 unit: gbp                # start in £ (kwh by default); the switch remembers your choice per device
 colour: orange           # orange (default), blue, green, purple, pink, teal, yellow or any CSS colour
-logo: /local/edf.svg     # optional image in the top right, from your /config/www folder
+logo: /local/edf.svg     # optional image at the end of the title bar, from your /config/www folder
 mpan: "1200000000000"    # only if you have more than one import meter
 ```
 

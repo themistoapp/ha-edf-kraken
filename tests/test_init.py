@@ -227,6 +227,9 @@ async def test_usage_websocket_is_meter_only(hass, freezer, entry, mock_client):
                 "mpan": MPAN,
                 "id": f"{DOMAIN}:electricity_{MPAN}_consumption".lower(),
                 "settled_to": "2026-10-24T00:00:00+00:00",
+                "arrived": None,
+                "checked": "2026-10-24T11:10:00+00:00",
+                "ok": True,
             }
         ]
     }
@@ -270,3 +273,39 @@ def test_price_change_between_days_is_not_a_band():
     change, end = datetime(2026, 10, 1, tzinfo=UK_TZ), datetime(2026, 11, 1, tzinfo=UK_TZ)
     rates = [Rate(datetime(2026, 9, 1, tzinfo=UK_TZ), change, 24.0), Rate(change, end, 26.0)]
     assert [_off_peak(rates, r.start) for r in rates] == [None, None]
+
+
+async def test_remembers_when_new_data_arrived(hass, hass_storage, freezer, entry, mock_client):
+    freezer.move_to("2026-10-24T11:10:00+00:00")
+    end = dt_util.utcnow().replace(hour=0, minute=0)
+    mock_client["consumption"].side_effect = lambda mpan, serial, f, t=None: consumption(f, end)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    source = entry.runtime_data.consumption
+    # What was there on the first look could be days old.
+    assert await source.async_arrived(MPAN) is None
+
+    freezer.move_to("2026-10-24T11:40:00+00:00")
+    await source.async_refresh()
+    assert await source.async_arrived(MPAN) is None
+
+    end += timedelta(hours=6)
+    freezer.move_to("2026-10-24T12:10:00+00:00")
+    await source.async_refresh()
+    arrived = dt_util.utcnow()
+    assert await source.async_arrived(MPAN) == arrived
+
+    # Nothing new, then a failure: neither moves it, and a restart keeps it.
+    freezer.move_to("2026-10-24T12:40:00+00:00")
+    await source.async_refresh()
+    checked = source.last_checked
+    assert checked == dt_util.utcnow()
+    mock_client["consumption"].side_effect = EdfApiError("KT-CT-1", "Down")
+    freezer.move_to("2026-10-24T13:10:00+00:00")
+    await source.async_refresh()
+    assert not source.last_update_success
+    assert (await source.async_arrived(MPAN), source.last_checked) == (arrived, checked)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert entry.runtime_data.consumption is not source
+    assert await entry.runtime_data.consumption.async_arrived(MPAN) == arrived

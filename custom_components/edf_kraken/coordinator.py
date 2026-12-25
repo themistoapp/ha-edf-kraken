@@ -160,6 +160,10 @@ class ConsumptionCoordinator(EdfCoordinator[dict[str, ConsumptionSummary]]):
         self.backfill_days = backfill_days
         self._version_store = statistics_version_store(hass, entry.entry_id)
         self._version_checked = False
+        # When readings beyond the ones already held first turned up, per meter. EDF doesn't say when it
+        # publishes them, so this is right to within one check.
+        self._seen: dict[str, dict[str, str]] | None = None
+        self.last_checked: datetime | None = None
 
     async def _fetch(self) -> dict[str, ConsumptionSummary]:
         await self._rebuild_if_outdated()
@@ -168,7 +172,37 @@ class ConsumptionCoordinator(EdfCoordinator[dict[str, ConsumptionSummary]]):
             if not point.serial:
                 continue
             result[point.mpan] = await self._fetch_point(point)
+        await self._note_arrivals(result)
+        self.last_checked = dt_util.utcnow()
         return result
+
+    async def async_arrived(self, mpan: str) -> datetime | None:
+        """When new readings last arrived; None until some have since this was first tracked."""
+        at = (await self._load_seen()).get(mpan, {}).get("arrived")
+        return dt_util.parse_datetime(at) if at else None
+
+    async def _load_seen(self) -> dict[str, dict[str, str]]:
+        if self._seen is None:
+            self._seen = (await self._version_store.async_load() or {}).get("_seen", {})
+        return self._seen
+
+    async def _note_arrivals(self, result: dict[str, ConsumptionSummary]) -> None:
+        seen = await self._load_seen()
+        changed = False
+        for mpan, summary in result.items():
+            if summary.latest_end is None:
+                continue
+            before = seen.get(mpan)
+            if before is None:
+                # The first look: these readings may have been there for days.
+                seen[mpan] = {"end": summary.latest_end.isoformat()}
+            elif summary.latest_end > dt_util.parse_datetime(before["end"]):
+                seen[mpan] = {"end": summary.latest_end.isoformat(), "arrived": dt_util.utcnow().isoformat()}
+            else:
+                continue
+            changed = True
+        if changed:
+            await self._version_store.async_save({"_version": STATISTICS_VERSION, "_seen": seen})
 
     async def _rebuild_if_outdated(self) -> None:
         """Clear statistics written by an older version with a pricing fault, so they're imported again.
