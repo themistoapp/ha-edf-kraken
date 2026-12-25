@@ -212,14 +212,10 @@ class EdfUsageCard extends HTMLElement {
   _rows() {
     const m = this._meter;
     if (!m) return "";
-    const rows = [["New data", m.arrived ? this._when(Date.parse(m.arrived)) : "None yet"]];
+    const rows = [];
     if (m.settled_to) {
       const end = Date.parse(m.settled_to), last = new Date(end - 1).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" }).replace(",", "");
-      rows.push(["Data up to", end === startOfDay(end) ? `End of ${last}` : `${last} ${new Date(end).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })}`]);
-    }
-    if (m.checked) {
-      const min = Math.max(Math.round((Date.now() - Date.parse(m.checked)) / 60000), 0);
-      rows.push(["Last checked", min < 1 ? "Just now" : min < 60 ? `${min} min ago` : this._when(Date.parse(m.checked))]);
+      rows.push(["Latest data", end === startOfDay(end) ? `End of ${last}` : `${last} ${new Date(end).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })}`]);
     }
     if (m.ok === false) rows.push(["Latest check", "Failed", "bad"]);
     return rows.map(([l, v, c]) => `<div class="r"><span>${l}</span><b class="${c ?? ""}">${esc(v)}</b></div>`).join("");
@@ -333,6 +329,8 @@ const STYLES = `
   .big small { font-size: 14px; line-height: 1; font-weight: 400; color: var(--quiet); margin-left: 4px; }
   .note { font-size: 13px; line-height: 16px; color: var(--quiet); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .chart svg { display: block; overflow: visible; }
+  @container (max-width: 349px) { .big.sm { font-size: 21px; } .big { font-size: 34px; } .big small { margin-left: 2px; font-size: 13px; } .stats > div:not(:first-child) .note { white-space: normal; } }
+  @container (max-width: 299px) { .big:not(.sm) { font-size: 40px; } }
   .grid { stroke: var(--line); stroke-width: 1; }
   .ax { fill: var(--quiet); font-size: 13px; }
   .ax.on { fill: var(--ink); font-weight: 500; }
